@@ -219,12 +219,24 @@ Every image pons runs (APIs, workers, Python and Rust services) follows the same
 | `CORS_ORIGINS` | `https://peel.appliedintelligent.com,capacitor://localhost,https://localhost` | pons `config.yml` |
 | `DATABASE_URL` | `mysql://peel_prod:…@10.10.2.20:3306/peel_prod` | pons |
 | `AI_DATABASE_URL` | `postgres://…@<workers>:5432/ai_prod` | pons (APIs that use AI data) |
+| `REDIS_URL`, `REDIS_PREFIX` | `redis://peel:…@<workers>:6380/0`, `peel:` | pons, for an app whose `config.yml` entry says `cache: <name>` (pons spec 007) |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | `ai-media-prod` | terra outputs and the vault, through pons |
 | `OIDC_ISSUER`, `OIDC_AUDIENCE` | `https://auth.appliedintelligent.com/realms/prod`, `peel-api` | pons |
 | `KILLBILL_URL`, `KILLBILL_API_KEY`, `KILLBILL_API_SECRET` | internal URL; the tenant's key and secret | pons |
 | `POSTHOG_KEY`, `POSTHOG_HOST` | the environment's project key, `https://eu.i.posthog.com` | pons `config.yml` |
 | Model provider keys | | pons secrets |
 | `LOG_LEVEL` | `info` | pons |
+
+**The cache** (`REDIS_URL`, pons spec 007): one Valkey store per environment on `workers`, a cache only.
+
+- Use `REDIS_URL` as given: it names the login, so the client sends a user name (`AUTH <user> <password>` or `HELLO … AUTH`).
+- Start every key and pub/sub channel with `REDIS_PREFIX`; anything else is refused with `NOPERM`.
+- Any key may be gone at any time: eviction at the memory ceiling, a restart, a login change. Rebuild from the source of
+  truth. Sessions or job queues that must survive need a pons spec first.
+- No `SCAN`, `KEYS`, `SELECT`, `FLUSHDB` or `FLUSHALL`: keep track of your own keys, or give them expiries.
+- Set expiries where they make sense, reconnect after a dropped connection (nightly at 04:30 UTC with `workers`'
+  updates), and keep a few connections per container: the store accepts 256 in all.
+- Never log `REDIS_URL`.
 
 An API that needs a new variable says so in its PR; the matching pons PR adds the value. Each API validates its variables at start-up and exits with a clear message if one is missing. Realm and tenant always come from these variables, never from code.
 
