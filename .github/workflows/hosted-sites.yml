@@ -1,0 +1,196 @@
+# Upload or delete the files of a hosted static site (pons spec 009, contracts/workflows.md). Started by pons's workflow
+# site-prepare, which finds the run by `request` and reads result.json; by hand only to delete (pons runbook site-remove).
+# Software that is not ours: whatever runs of it, runs in `take`, which holds no credential.
+name: hosted-sites
+run-name: ${{ inputs.action }} ${{ inputs.site }} ${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "publish uploads the files; delete removes the site's uploads"
+        type: choice
+        options: [publish, delete]
+        required: true
+      site:
+        description: "The site's name in pons"
+        type: string
+        required: true
+      request:
+        description: "Set by pons"
+        type: string
+      image:
+        description: "Set by pons: an image by its digest"
+        type: string
+      files:
+        description: "Set by pons: the folder inside the image"
+        type: string
+      source:
+        description: "Set by pons: a public repository"
+        type: string
+      commit:
+        description: "Set by pons: the commit"
+        type: string
+      build:
+        description: "Set by pons: the build command"
+        type: string
+      output:
+        description: "Set by pons: the folder with the website"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-sites-${{ inputs.site }}
+  cancel-in-progress: false
+
+env:
+  ACTION: ${{ inputs.action }}
+  SITE: ${{ inputs.site }}
+  REQUEST: ${{ inputs.request }}
+
+jobs:
+  # Foreign code may run here: no secret, no environment, a token that only reads this public repository.
+  take:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      error: ${{ steps.take.outputs.error || steps.pack.outputs.error }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Inputs are environment variables, never part of the command.
+      - name: Take the files out of the image, or build them
+        id: take
+        env:
+          IMAGE: ${{ inputs.image }}
+          FILES: ${{ inputs.files }}
+          SOURCE: ${{ inputs.source }}
+          COMMIT: ${{ inputs.commit }}
+          BUILD: ${{ inputs.build }}
+          OUTPUT: ${{ inputs.output }}
+        run: python3 hosted-sites/site.py take "$RUNNER_TEMP/site/files"
+
+      - name: Pack them
+        id: pack
+        run: python3 hosted-sites/site.py pack "$RUNNER_TEMP/site/files" "$RUNNER_TEMP/site.tar"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: ${{ runner.temp }}/site.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # A new machine, with the credential: runs only what this repository holds.
+  publish:
+    needs: take
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: hosted-sites
+    outputs:
+      error: ${{ steps.unpack.outputs.error || steps.project.outputs.error || steps.uploaded.outputs.error }}
+      published: ${{ steps.uploaded.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: ${{ runner.temp }}
+
+      - name: Check the files again
+        id: unpack
+        run: python3 hosted-sites/site.py unpack "$RUNNER_TEMP/site.tar" "$RUNNER_TEMP/files"
+
+      # With the lock file, and before any step that holds the credential.
+      - name: Install the uploader
+        run: npm ci --prefix hosted-sites --no-audit --no-fund
+
+      - name: Make the project if it is missing
+        id: project
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 hosted-sites/site.py project
+
+      # From an empty folder: the uploader also reads settings from the folder it starts in.
+      - name: Upload
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          mkdir "$RUNNER_TEMP/empty"
+          cd "$RUNNER_TEMP/empty"
+          "$GITHUB_WORKSPACE/hosted-sites/node_modules/.bin/wrangler" pages deploy "$RUNNER_TEMP/files" \
+            --project-name "site-$SITE" --branch upload --commit-message "$REQUEST" --commit-dirty=true
+
+      - name: Read its address
+        id: uploaded
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          address="$(python3 hosted-sites/site.py uploaded)" || { echo "$address"; exit 1; }
+          echo "published=$address" >> "$GITHUB_OUTPUT"
+
+  delete:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'delete'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: hosted-sites
+    outputs:
+      error: ${{ steps.delete.outputs.error }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Delete the project and its uploads
+        id: delete
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 hosted-sites/site.py delete
+
+  # What pons reads, also after a failure.
+  result:
+    needs: [take, publish, delete]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Write the result
+        env:
+          TAKE: ${{ needs.take.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          DELETE: ${{ needs.delete.result }}
+          ERROR: ${{ needs.take.outputs.error || needs.publish.outputs.error || needs.delete.outputs.error }}
+          PUBLISHED: ${{ needs.publish.outputs.published }}
+        run: |
+          unclear="the run failed; its log says why"
+          if [[ -n "$ERROR" ]]; then
+            jq -n --arg error "$ERROR" '{error: $error}' > result.json
+          elif [[ "$ACTION" == publish && "$PUBLISH" == success ]]; then
+            jq -n --arg published "$PUBLISHED" '{published: $published}' > result.json
+          elif [[ "$ACTION" == delete && "$DELETE" == success ]]; then
+            echo '{"deleted": true}' > result.json
+          else
+            echo "take: $TAKE, publish: $PUBLISH, delete: $DELETE"
+            jq -n --arg error "$unclear" '{error: $error}' > result.json
+          fi
+          cat result.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result
+          path: result.json
+          retention-days: 7

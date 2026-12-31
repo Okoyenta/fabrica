@@ -1,0 +1,54 @@
+# The tests of hosted-sites/, and that its uploader installs from its lock file. No credential.
+name: hosted-sites-tests
+
+on:
+  pull_request:
+    paths: [hosted-sites/**, .github/workflows/hosted-sites*.yml]
+  push:
+    branches: [main]
+    paths: [hosted-sites/**, .github/workflows/hosted-sites*.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Script tests
+        run: python3 hosted-sites/test_site.py
+
+      # A real image and a real repository, taken as the workflow takes them, and nothing uploaded.
+      - name: Take a website out of an image
+        env:
+          ACTION: publish
+          SITE: test
+          IMAGE: docker.io/library/nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+          FILES: /usr/share/nginx/html
+        run: |
+          python3 hosted-sites/site.py take "$RUNNER_TEMP/image/files"
+          python3 hosted-sites/site.py pack "$RUNNER_TEMP/image/files" "$RUNNER_TEMP/image.tar"
+          python3 hosted-sites/site.py unpack "$RUNNER_TEMP/image.tar" "$RUNNER_TEMP/image/again"
+          grep -q nginx "$RUNNER_TEMP/image/again/index.html"
+
+      - name: Build a website from a commit
+        env:
+          ACTION: publish
+          SITE: test
+          SOURCE: https://github.com/Okoyenta/fabrica
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          BUILD: mkdir dist && echo built > dist/index.html
+          OUTPUT: dist
+        run: |
+          python3 hosted-sites/site.py take "$RUNNER_TEMP/source/files"
+          grep -q built "$RUNNER_TEMP/source/files/index.html"
+
+      - name: The uploader installs and starts
+        run: |
+          npm ci --prefix hosted-sites --no-audit --no-fund
+          hosted-sites/node_modules/.bin/wrangler --version
