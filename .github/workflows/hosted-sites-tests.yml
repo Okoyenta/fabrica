@@ -52,3 +52,69 @@ jobs:
         run: |
           npm ci --prefix hosted-sites --no-audit --no-fund
           hosted-sites/node_modules/.bin/wrangler --version
+
+  # A real program from its source, as the workflow builds, checks and pushes it, to a registry that ends with this job.
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A small public program with a Dockerfile, at its release v2.27.1.
+      - name: Build a program
+        env:
+          ACTION: build
+          SITE: test
+          SOURCE: https://github.com/mccutchen/go-httpbin
+          COMMIT: "cf303e742bde083e4ce0da3b4ec09febdbcd615f"
+        run: python3 hosted-sites/site.py image "$RUNNER_TEMP/image.tar"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          compression-level: 1
+          retention-days: 1
+
+  push:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}
+
+      # The version and checksum pons scans with (its scripts/install-tools.sh).
+      - name: Install the scanner
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz" | sha256sum --check
+          tar -xzf trivy.tar.gz trivy
+
+      - name: Check it, push it and fetch it by its digest
+        env:
+          SITE: test
+          COMMIT: "cf303e742bde083e4ce0da3b4ec09febdbcd615f"
+          REGISTRY: localhost:5000
+          REGISTRY_PREFIX: space/fabrica/
+        run: |
+          skopeo copy --quiet "docker-archive:$RUNNER_TEMP/image.tar" "oci:$RUNNER_TEMP/image"
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/image" --quiet --scanners vuln --severity CRITICAL \
+            --ignore-unfixed --format json --timeout 8m --output "$RUNNER_TEMP/report.json"
+          facts="$(python3 hosted-sites/site.py facts "$RUNNER_TEMP/image" "$RUNNER_TEMP/report.json")" ||
+            { echo "$facts"; exit 1; }
+          jq . <<< "$facts"
+          docker run --detach --publish 127.0.0.1:5000:5000 docker.io/library/registry:3
+          sleep 3
+          python3 hosted-sites/site.py push "$RUNNER_TEMP/image" --dest-tls-verify=false
+          docker manifest inspect --insecure "localhost:5000/space/fabrica/sites@$(jq -r .digest <<< "$facts")"

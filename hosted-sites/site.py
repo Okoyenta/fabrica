@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Take, check and upload the files of a hosted static site (pons spec 009). Used by .github/workflows/hosted-sites.yml only.
+"""Take, check and upload the files of a hosted static site, or build a hosted program for our Arm servers (pons spec
+009). Used by .github/workflows/hosted-sites.yml only.
 
 usage: hosted-sites/site.py inputs             refuse inputs this workflow does not know
        hosted-sites/site.py take <folder>      copy the files out of the image, or fetch and build the commit
@@ -8,6 +9,9 @@ usage: hosted-sites/site.py inputs             refuse inputs this workflow does 
        hosted-sites/site.py project            make the Pages project if it is missing
        hosted-sites/site.py uploaded           print the address of the upload this run made
        hosted-sites/site.py delete             delete the Pages project and every upload in it
+       hosted-sites/site.py image <tar>        build the commit's Dockerfile; the image as docker save writes it
+       hosted-sites/site.py facts <layout> <report>   check the image and print what pons has to know of it, in one line
+       hosted-sites/site.py push <layout>      push the image to fabrica/sites, under a label used once
 
 Inputs come as environment variables (ACTION, SITE, REQUEST, IMAGE, FILES, SOURCE, COMMIT, BUILD, OUTPUT) and are data:
 none is ever part of a command line, but BUILD, which is a command by nature and runs in a job without any credential.
@@ -36,6 +40,8 @@ FORMS = {
 # Cloudflare Pages, https://developers.cloudflare.com/pages/platform/limits/
 MOST_FILES, MOST_BYTES = 20_000, 25 * 2**20
 # Pages would run these on our account: a static site is files only.
+# The most pons runs, as downloaded (pons research.md R10).
+MOST_IMAGE_BYTES = 10**9
 PROGRAMS = ("_worker.js", "_worker.bundle", "functions")
 API = "https://api.cloudflare.com/client/v4/accounts"
 
@@ -49,8 +55,8 @@ def value(name):
 
 
 def check_inputs():
-    if value("ACTION") not in ("publish", "delete"):
-        raise Stopped("action: must be publish or delete")
+    if value("ACTION") not in ("publish", "build", "delete"):
+        raise Stopped("action: must be publish, build or delete")
     if not NAME.fullmatch(value("SITE")):
         raise Stopped("site: not a site's name")
     given = {name for name in FORMS if value(name)}
@@ -58,6 +64,10 @@ def check_inputs():
         if not FORMS[name].fullmatch(value(name)):
             raise Stopped(f"{name.lower()}: not in the form pons sends")
     if value("ACTION") == "delete":
+        return
+    if value("ACTION") == "build":
+        if given - {"REQUEST"} != {"SOURCE", "COMMIT"} or value("BUILD"):
+            raise Stopped("a program needs source and commit, and nothing else")
         return
     if given - {"REQUEST"} not in ({"IMAGE", "FILES"}, {"SOURCE", "COMMIT", "OUTPUT"}):
         raise Stopped("needs image and files, or source, commit and output")
@@ -87,16 +97,37 @@ def take_from_image(folder):
     if made.returncode:
         raise Stopped("image: could not be opened")
     container = made.stdout.strip().splitlines()[-1]
-    run(["docker", "cp", f"{container}:{value('FILES')}/.", str(folder)], f"files: the image has no folder {value('FILES')}")
+    run(
+        ["docker", "cp", f"{container}:{value('FILES')}/.", str(folder)],
+        f"files: the image has no folder {value('FILES')}",
+    )
+
+
+def fetch(work):
+    """The commit's files, in a new folder."""
+    work.mkdir(parents=True)
+    git = [
+        "git",
+        "-C",
+        str(work),
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+    ]
+    run([*git, "init", "--quiet"], "source: git did not start")
+    run(
+        [*git, "fetch", "--quiet", "--depth", "1", value("SOURCE"), value("COMMIT")],
+        "source: the commit could not be fetched",
+    )
+    run([*git, "checkout", "--quiet", "FETCH_HEAD"], "source: the commit could not be opened")
 
 
 def take_from_source(folder):
     work = folder.parent / "source"
-    work.mkdir()
-    git = ["git", "-C", str(work), "-c", "credential.helper=", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"]
-    run([*git, "init", "--quiet"], "source: git did not start")
-    run([*git, "fetch", "--quiet", "--depth", "1", value("SOURCE"), value("COMMIT")], "source: the commit could not be fetched")
-    run([*git, "checkout", "--quiet", "FETCH_HEAD"], "source: the commit could not be opened")
+    fetch(work)
     if value("BUILD"):
         # Foreign code. This job has no credential, and what it leaves is checked again in the next one.
         run(["bash", "-c", value("BUILD")], "build: the command failed; its output is in the run's log", cwd=work)
@@ -209,6 +240,98 @@ def delete():
     print(f"deleted the project {name}")
 
 
+def build_image(tar):
+    """Runs the repository's Dockerfile: foreign code, in a job without any credential."""
+    work = tar.parent / "source"
+    fetch(work)
+    if not (work / "Dockerfile").is_file():
+        raise Stopped("source: the repository has no Dockerfile in its first folder")
+    # One plain image: no attached attestations (terra's docs/fabrica/image-registry.md).
+    build = [
+        "docker",
+        "build",
+        "--platform",
+        "linux/arm64",
+        "--provenance=false",
+        "--sbom=false",
+        "--tag",
+        "site:built",
+    ]
+    run([*build, str(work)], "build: the Dockerfile failed; its output is in the run's log")
+    run(["docker", "save", "--output", str(tar), "site:built"], "build: the image could not be saved")
+
+
+def blob(layout, digest):
+    """A document of an OCI layout, by its digest."""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError(digest)
+    return json.loads((layout / "blobs/sha256" / digest.removeprefix("sha256:")).read_bytes())
+
+
+def image_facts(layout, report):
+    """What pons decides on (pons contracts/workflows.md). The image is data here: it was built where foreign code runs."""
+    try:
+        (listed,) = json.loads((layout / "index.json").read_bytes())["manifests"]
+        manifest = blob(layout, listed["digest"])
+        settings = blob(layout, manifest["config"]["digest"])
+        size = sum(layer["size"] for layer in manifest["layers"])
+        inner = settings.get("config") or {}
+        ports = sorted(int(p.split("/")[0]) for p in inner.get("ExposedPorts") or {} if not p.endswith("/udp"))
+        volumes = sorted(inner.get("Volumes") or {})
+        user = inner.get("User") or ""
+        platform = f"{settings.get('os')}/{settings.get('architecture')}"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise Stopped("image: could not be read after the build") from None
+    if platform != "linux/arm64":
+        raise Stopped(f"image: was built for {platform}, not for our Arm servers (linux/arm64)")
+    if size > MOST_IMAGE_BYTES:
+        raise Stopped(f"image: {size / 1e9:.1f} GB as downloaded; at most 1 GB")
+    for folder in volumes:
+        if not FORMS["FILES"].fullmatch(folder):
+            raise Stopped("image: declares a volume that is not a full path of plain names")
+    if not isinstance(user, str) or not re.fullmatch(r"[\w.:-]*", user):
+        raise Stopped("image: its user is not a plain name")
+    findings = {
+        item["VulnerabilityID"]: f"{item['PkgName']} {item['InstalledVersion']}, fixed in {item['FixedVersion']}"
+        for result in json.loads(report.read_bytes()).get("Results") or []
+        for item in result.get("Vulnerabilities") or []
+        if item.get("Severity") == "CRITICAL" and item.get("FixedVersion")
+    }
+    return {
+        "digest": listed["digest"],
+        "size": size,
+        "user": user,
+        "ports": ports,
+        "volumes": volumes,
+        "findings": findings,
+    }
+
+
+def push(layout, *options):
+    """The login comes from the step before, in REGISTRY_AUTH_FILE. The registry's path is never printed."""
+    place = f"{value('REGISTRY')}/{value('REGISTRY_PREFIX')}sites"
+    if not re.fullmatch(r"[a-z0-9.:-]+/([a-z0-9._-]+/)*sites", place):
+        raise Stopped("registry: REGISTRY or REGISTRY_PREFIX is not set as terra's docs/fabrica/hosted-sites.md says")
+    if not NAME.fullmatch(value("SITE")) or not value("GITHUB_RUN_ID").isdigit():
+        raise Stopped("site: not a site's name")
+    # Never reused: a second build of the same commit is another image.
+    label = f"{value('SITE')}-{value('COMMIT')[:12]}-{value('GITHUB_RUN_ID')}"
+    command = [
+        "skopeo",
+        "copy",
+        "--quiet",
+        "--preserve-digests",
+        *options,
+        f"oci:{layout}",
+        f"docker://{place}:{label}",
+    ]
+    done = subprocess.run(command, check=False, capture_output=True, text=True)
+    if done.returncode:
+        print(done.stderr.replace(place, "fabrica/sites"))
+        raise Stopped("registry: the image could not be pushed; the run's log says why")
+    print(f"pushed fabrica/sites:{label}")
+
+
 def main(arguments):
     try:
         match arguments:
@@ -224,6 +347,13 @@ def main(arguments):
                 pack(Path(folder), tar)
             case ["unpack", tar, folder]:
                 unpack(tar, Path(folder))
+            case ["image", tar]:
+                check_inputs()
+                build_image(Path(tar).resolve())
+            case ["facts", layout, report]:
+                print(json.dumps(image_facts(Path(layout), Path(report))))
+            case ["push", layout, *options]:
+                push(Path(layout).resolve(), *options)
             case ["project"]:
                 make_project()
             case ["uploaded"]:

@@ -1,6 +1,7 @@
-# Upload or delete the files of a hosted static site (pons spec 009, contracts/workflows.md). Started by pons's workflow
+# Upload or delete the files of a hosted static site, or build a hosted program for our Arm servers and push it to our
+# registry (pons spec 009, contracts/workflows.md). Started by pons's workflow
 # site-prepare, which finds the run by `request` and reads result.json; by hand only to delete (pons runbook site-remove).
-# Software that is not ours: whatever runs of it, runs in `take`, which holds no credential.
+# Software that is not ours: whatever runs of it, runs in `take` or `build`, which hold no credential.
 name: hosted-sites
 run-name: ${{ inputs.action }} ${{ inputs.site }} ${{ inputs.request }}
 
@@ -8,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "publish uploads the files; delete removes the site's uploads"
+        description: "publish uploads the files; build makes a program's image; delete removes the site's uploads"
         type: choice
-        options: [publish, delete]
+        options: [publish, build, delete]
         required: true
       site:
         description: "The site's name in pons"
@@ -161,9 +162,97 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 hosted-sites/site.py delete
 
+  # The Dockerfile is foreign code: no secret, no environment, and Arm, so nothing is emulated.
+  build:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'build'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    outputs:
+      error: ${{ steps.build.outputs.error }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        id: build
+        env:
+          SOURCE: ${{ inputs.source }}
+          COMMIT: ${{ inputs.commit }}
+        run: python3 hosted-sites/site.py image "$RUNNER_TEMP/image.tar"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  # A new machine: the image is only data here, never started. The login comes last, once it is checked.
+  push:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: hosted-sites
+    outputs:
+      error: ${{ steps.facts.outputs.error || steps.push.outputs.error }}
+      facts: ${{ steps.facts.outputs.facts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}
+
+      # The version and checksum pons scans with (its scripts/install-tools.sh).
+      - name: Install the scanner
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz" | sha256sum --check
+          tar -xzf trivy.tar.gz trivy
+
+      # Compressed once, so that its digest and size are known before the push and stay the same.
+      - name: Scan it
+        run: |
+          skopeo copy --quiet "docker-archive:$RUNNER_TEMP/image.tar" "oci:$RUNNER_TEMP/image"
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/image" --quiet --scanners vuln --severity CRITICAL \
+            --ignore-unfixed --format json --timeout 8m --output "$RUNNER_TEMP/report.json"
+
+      # pons decides on the vulnerabilities: only its file says which ones the owner accepted.
+      - name: Check it
+        id: facts
+        run: |
+          facts="$(python3 hosted-sites/site.py facts "$RUNNER_TEMP/image" "$RUNNER_TEMP/report.json")" ||
+            { echo "$facts"; exit 1; }
+          echo "facts=$facts" >> "$GITHUB_OUTPUT"
+
+      - name: Push it
+        id: push
+        env:
+          COMMIT: ${{ inputs.commit }}
+          REGISTRY: ${{ secrets.REGISTRY }}
+          REGISTRY_PREFIX: ${{ secrets.REGISTRY_PREFIX }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/registry.json
+        run: |
+          trap 'rm -f "$REGISTRY_AUTH_FILE"' EXIT
+          if ! skopeo login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin <<< "$REGISTRY_TOKEN"; then
+            echo "error=registry: refused the login (terra's runbook registry-token-rotate)" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          python3 hosted-sites/site.py push "$RUNNER_TEMP/image"
+
   # What pons reads, also after a failure.
   result:
-    needs: [take, publish, delete]
+    needs: [take, publish, build, push, delete]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -172,19 +261,26 @@ jobs:
         env:
           TAKE: ${{ needs.take.result }}
           PUBLISH: ${{ needs.publish.result }}
+          BUILD: ${{ needs.build.result }}
+          PUSH: ${{ needs.push.result }}
           DELETE: ${{ needs.delete.result }}
-          ERROR: ${{ needs.take.outputs.error || needs.publish.outputs.error || needs.delete.outputs.error }}
+          FAILED: ${{ needs.build.outputs.error || needs.push.outputs.error || needs.delete.outputs.error }}
+          ERROR: ${{ needs.take.outputs.error || needs.publish.outputs.error }}
           PUBLISHED: ${{ needs.publish.outputs.published }}
+          FACTS: ${{ needs.push.outputs.facts }}
         run: |
           unclear="the run failed; its log says why"
+          ERROR="${ERROR:-$FAILED}"
           if [[ -n "$ERROR" ]]; then
             jq -n --arg error "$ERROR" '{error: $error}' > result.json
           elif [[ "$ACTION" == publish && "$PUBLISH" == success ]]; then
             jq -n --arg published "$PUBLISHED" '{published: $published}' > result.json
+          elif [[ "$ACTION" == build && "$PUSH" == success ]]; then
+            jq -n --argjson facts "$FACTS" '{facts: $facts}' > result.json
           elif [[ "$ACTION" == delete && "$DELETE" == success ]]; then
             echo '{"deleted": true}' > result.json
           else
-            echo "take: $TAKE, publish: $PUBLISH, delete: $DELETE"
+            echo "take: $TAKE, publish: $PUBLISH, build: $BUILD, push: $PUSH, delete: $DELETE"
             jq -n --arg error "$unclear" '{error: $error}' > result.json
           fi
           cat result.json
