@@ -153,6 +153,9 @@ Rationale: pons can only watch what fabrica makes visible.
   credentials; images reach servers only through a version PR in pons.
 - fabrica MUST NOT create or change cloud resources; a new hostname, Pages project, bucket or
   registry repository is a linked terra change.
+- For hosted sites only (websites that are not our products, pons's `environments/prod/sites.yml`), fabrica's
+  workflow `hosted-sites`, started by pons, makes and deletes the Pages projects named `site-*`. Code of such
+  a site MUST run only in a job that holds no credential.
 - A change to a contract with pons (environment variables, ports, health paths, CORS origins) or
   with terra (hostnames, Pages projects) MUST link the matching PR in the other repository.
 
@@ -265,4 +268,4 @@ Complexity Tracking section.
 | VII: changes reach `main` only after review | `main` has no branch protection; merging only after `checks` passes is the owner's discipline. Production releases are approved by the owner starting `promote.yml`, `sites.yml promote` or `mobile.yml` by hand on `main` | GitHub's free plan has neither required reviewers nor branch protection on private repositories | the repository moves to a GitHub plan that allows them; then protect `main` and add the owner as reviewer on `web-prod`, `sites-prod` and `mobile-release` |
 | IX: CI builds run in GitHub Actions | iOS release builds run on the owner's Mac with fastlane, outside CI | GitHub's macOS runners use far more of the free plan's minutes | release volume justifies a macOS runner or a mobile CI service |
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-12 | **Last Amended**: 2026-12-12
+**Version**: 1.1.0 | **Ratified**: 2026-12-12 | **Last Amended**: 2026-12-31

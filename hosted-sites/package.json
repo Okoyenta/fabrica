@@ -1,0 +1,8 @@
+{
+  "name": "hosted-sites",
+  "private": true,
+  "description": "The uploader of .github/workflows/hosted-sites.yml, pinned with its dependencies",
+  "dependencies": {
+    "wrangler": "4.177.0"
+  }
+}
